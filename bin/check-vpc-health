@@ -1,0 +1,202 @@
+#!/bin/bash
+#
+# check-vpc-health - Monitor VPC capacity and health for cluster pools
+#
+# This script checks VPC subnet capacity, IP address usage, and overall health
+# for shared VPCs used by cluster pools.
+#
+# Usage:
+#   check-vpc-health [OPTIONS]
+#
+# Options:
+#   --vpc-id VPC              VPC ID to check
+#   --subnet-id SUBNET        Subnet ID to check (overrides VPC)
+#   --region REGION           AWS region (default: from config)
+#   --alert-threshold PCT     Alert when usage exceeds this percentage (default: 80)
+#   --email EMAIL             Send alerts to this email
+#   --help                    Show this help message
+#
+
+# Source common library
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/common.sh
+source "$SCRIPT_DIR/../lib/common.sh"
+
+# Script-specific defaults
+VPC_ID_CHECK=""
+SUBNET_ID_CHECK=""
+REGION=""
+ALERT_THRESHOLD=80
+ALERT_EMAIL=""
+
+# Parse arguments
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --vpc-id)
+      VPC_ID_CHECK="$2"
+      shift 2
+      ;;
+    --subnet-id)
+      SUBNET_ID_CHECK="$2"
+      shift 2
+      ;;
+    --region)
+      REGION="$2"
+      shift 2
+      ;;
+    --alert-threshold)
+      ALERT_THRESHOLD="$2"
+      shift 2
+      ;;
+    --email)
+      ALERT_EMAIL="$2"
+      shift 2
+      ;;
+    --help)
+      grep "^#" "$0" | grep -v "^#!/" | sed 's/^# //' | sed 's/^#//'
+      exit 0
+      ;;
+    *)
+      log_error "Unknown option: $1"
+      echo "Use --help for usage information"
+      exit 1
+      ;;
+  esac
+done
+
+# Initialize
+init_script
+
+# Use configured values if not overridden
+REGION="${REGION:-$AWS_PRIMARY_REGION}"
+VPC_ID_CHECK="${VPC_ID_CHECK:-$VPC_ID}"
+SUBNET_ID_CHECK="${SUBNET_ID_CHECK:-$VPC_PRIVATE_SUBNET}"
+
+LOG_FILE=$(create_log_file "check-vpc-health")
+exec > >(tee -a "$LOG_FILE")
+exec 2>&1
+
+print_header "VPC HEALTH CHECK - $ACCOUNT_ID"
+
+echo "Region: $REGION"
+echo "VPC ID: ${VPC_ID_CHECK:-auto-detect}"
+echo "Subnet ID: ${SUBNET_ID_CHECK:-auto-detect}"
+echo "Alert Threshold: ${ALERT_THRESHOLD}%"
+echo "Log: $LOG_FILE"
+echo ""
+
+# Function to check subnet capacity
+check_subnet_capacity() {
+  local subnet_id="$1"
+  local region="$2"
+
+  log_info "Checking subnet: $subnet_id"
+
+  # Get subnet details
+  local subnet_info
+  subnet_info=$(aws ec2 describe-subnets --region "$region" \
+    --subnet-ids "$subnet_id" --output json 2>/dev/null)
+
+  if [ -z "$subnet_info" ]; then
+    log_error "Could not get subnet information"
+    return 1
+  fi
+
+  local cidr_block
+  local available_ips
+  local subnet_name
+
+  cidr_block=$(echo "$subnet_info" | jq -r '.Subnets[0].CidrBlock')
+  available_ips=$(echo "$subnet_info" | jq -r '.Subnets[0].AvailableIpAddressCount')
+  subnet_name=$(echo "$subnet_info" | jq -r '.Subnets[0].Tags[]? | select(.Key=="Name") | .Value' || echo "unnamed")
+
+  # Calculate total IPs
+  local total_ips
+  total_ips=$(python3 -c "import ipaddress; print(ipaddress.IPv4Network('$cidr_block').num_addresses - 5)" 2>/dev/null || echo "unknown")
+
+  # Calculate used IPs
+  local used_ips=$((total_ips - available_ips))
+  local usage_pct=0
+  if [ "$total_ips" != "unknown" ] && [ "$total_ips" -gt 0 ]; then
+    usage_pct=$((used_ips * 100 / total_ips))
+  fi
+
+  echo "  Name: $subnet_name"
+  echo "  CIDR: $cidr_block"
+  echo "  Total IPs: $total_ips"
+  echo "  Used IPs: $used_ips"
+  echo "  Available IPs: $available_ips"
+  echo "  Usage: ${usage_pct}%"
+
+  # Check alert threshold
+  if [ "$usage_pct" -ge "$ALERT_THRESHOLD" ]; then
+    log_warning "  ALERT: Subnet usage (${usage_pct}%) exceeds threshold (${ALERT_THRESHOLD}%)"
+
+    if [ -n "$ALERT_EMAIL" ]; then
+      echo "Subnet $subnet_id usage: ${usage_pct}%" | \
+        mail -s "VPC Alert: Subnet capacity warning" "$ALERT_EMAIL" 2>/dev/null || true
+    fi
+  else
+    log_success "  Subnet capacity OK"
+  fi
+
+  echo ""
+}
+
+# Check EIP quota
+check_eip_quota() {
+  local region="$1"
+
+  log_info "Checking Elastic IP quota in $region..."
+
+  local eip_count
+  eip_count=$(aws ec2 describe-addresses --region "$region" \
+    --query 'length(Addresses[])' --output text 2>/dev/null || echo "0")
+
+  local eip_quota="${EIP_QUOTA:-300}"
+  local eip_usage_pct=$((eip_count * 100 / eip_quota))
+
+  echo "  EIPs in use: $eip_count / $eip_quota (${eip_usage_pct}%)"
+
+  if [ "$eip_usage_pct" -ge 90 ]; then
+    log_error "  CRITICAL: EIP usage at ${eip_usage_pct}%"
+  elif [ "$eip_usage_pct" -ge 80 ]; then
+    log_warning "  WARNING: EIP usage at ${eip_usage_pct}%"
+  else
+    log_success "  EIP usage OK"
+  fi
+
+  echo ""
+}
+
+# Main checks
+echo "================================================================================"
+echo " HEALTH CHECKS"
+echo "================================================================================"
+echo ""
+
+# Check subnet if specified
+if [ -n "$SUBNET_ID_CHECK" ]; then
+  check_subnet_capacity "$SUBNET_ID_CHECK" "$REGION"
+fi
+
+# Check EIP quota
+check_eip_quota "$REGION"
+
+# Check for leaked resources
+log_info "Checking for leaked resources..."
+unassociated_eips=$(aws ec2 describe-addresses --region "$REGION" \
+  --query 'Addresses[?AssociationId==`null`] | length(@)' --output text 2>/dev/null || echo "0")
+
+if [ "$unassociated_eips" -gt 0 ]; then
+  log_warning "Found $unassociated_eips unassociated Elastic IPs"
+  log_info "Run 'check-leaked-resources --region $REGION' for details"
+else
+  log_success "No unassociated EIPs found"
+fi
+
+echo ""
+
+print_footer
+
+exit 0

@@ -1,0 +1,37 @@
+apiVersion: v1
+metadata:
+  name: install-config-sno-m7g-4xlarge-spot-arm-byo-vpc
+baseDomain: your-account.example.com
+controlPlane:
+  hyperthreading: Enabled
+  name: master
+  replicas: 1
+  architecture: arm64
+  platform:
+    aws:
+      zones:
+        - us-east-1a
+      rootVolume:
+        size: 100
+        type: gp3
+      type: m7g.4xlarge
+      spotMarketOptions: {}
+compute:
+- name: worker
+  replicas: 0
+networking:
+  networkType: OVNKubernetes
+  clusterNetwork:
+  - cidr: 10.128.0.0/14
+    hostPrefix: 23
+  machineNetwork:
+  - cidr: 10.0.0.0/16
+  serviceNetwork:
+  - 172.30.0.0/16
+platform:
+  aws:
+    region: us-east-1
+    subnets:
+      - subnet-xxxxxxxxxxxx  # Public subnet from terraform output
+      - subnet-xxxxxxxxxxxx  # Private subnet from terraform output 
+pullSecret: ""

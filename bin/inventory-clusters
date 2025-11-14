@@ -1,0 +1,280 @@
+#!/bin/bash
+#
+# inventory-clusters - Show complete inventory of all cluster-related AWS resources
+#
+# This script provides a comprehensive view of ALL cluster resources in AWS,
+# not just leaked ones. Use this to understand total usage and costs.
+#
+# Usage:
+#   inventory-clusters [OPTIONS]
+#
+# Options:
+#   --region REGION       AWS region to scan (default: from config)
+#   --all-regions         Scan all configured regions
+#   --format [table|json|csv]  Output format (default: table)
+#   --output FILE         Write output to file
+#   --help                Show this help message
+#
+
+# Source common library
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/common.sh
+source "$SCRIPT_DIR/../lib/common.sh"
+
+# Script-specific defaults
+REGIONS=()
+SCAN_ALL_REGIONS=false
+OUTPUT_FORMAT="table"
+OUTPUT_FILE=""
+
+# Parse arguments
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --region)
+      REGIONS+=("$2")
+      shift 2
+      ;;
+    --all-regions)
+      SCAN_ALL_REGIONS=true
+      shift
+      ;;
+    --format)
+      OUTPUT_FORMAT="$2"
+      shift 2
+      ;;
+    --output)
+      OUTPUT_FILE="$2"
+      shift 2
+      ;;
+    --help)
+      grep "^#" "$0" | grep -v "^#!/" | sed 's/^# //' | sed 's/^#//'
+      exit 0
+      ;;
+    *)
+      log_error "Unknown option: $1"
+      echo "Use --help for usage information"
+      exit 1
+      ;;
+  esac
+done
+
+# Initialize
+init_script
+
+# Determine regions to scan
+if [ "$SCAN_ALL_REGIONS" = "true" ]; then
+  IFS=',' read -ra REGIONS <<< "${AWS_REGIONS:-us-east-1,us-east-2}"
+elif [ ${#REGIONS[@]} -eq 0 ]; then
+  REGIONS=("$AWS_PRIMARY_REGION")
+fi
+
+LOG_FILE=$(create_log_file "inventory-clusters")
+
+if [ -n "$OUTPUT_FILE" ]; then
+  exec > >(tee -a "$LOG_FILE" "$OUTPUT_FILE")
+else
+  exec > >(tee -a "$LOG_FILE")
+fi
+exec 2>&1
+
+print_header "CLUSTER INVENTORY - $ACCOUNT_ID"
+
+echo "Regions: ${REGIONS[*]}"
+echo "Format: $OUTPUT_FORMAT"
+echo "Log: $LOG_FILE"
+[ -n "$OUTPUT_FILE" ] && echo "Output: $OUTPUT_FILE"
+echo ""
+
+# Global counters
+declare -A region_stats
+
+# Function: Get region inventory
+get_region_inventory() {
+  local region="$1"
+
+  log_info "Scanning region: $region..."
+
+  # Get all cluster-tagged VPCs
+  local all_vpcs
+  all_vpcs=$(aws ec2 describe-vpcs --region "$region" \
+    --filters "Name=tag-key,Values=kubernetes.io/cluster/*" \
+    --query 'Vpcs[].VpcId' --output text 2>/dev/null || echo "")
+
+  local vpc_count=0
+  local total_instances=0
+  local active_clusters=0
+  local leaked_vpcs=0
+  local total_nat_gateways=0
+  local total_cost_estimate=0
+
+  if [ -n "$all_vpcs" ]; then
+    vpc_count=$(echo "$all_vpcs" | wc -w | tr -d ' ')
+
+    for vpc in $all_vpcs; do
+      # Check instances in VPC
+      local instance_count
+      instance_count=$(aws ec2 describe-instances --region "$region" \
+        --filters "Name=vpc-id,Values=$vpc" "Name=instance-state-name,Values=running,stopped,pending" \
+        --query 'length(Reservations[].Instances[])' --output text 2>/dev/null || echo "0")
+
+      total_instances=$((total_instances + instance_count))
+
+      if [ "$instance_count" -gt 0 ]; then
+        ((active_clusters++))
+      else
+        ((leaked_vpcs++))
+      fi
+
+      # Count NAT Gateways in VPC
+      local nat_count
+      nat_count=$(aws ec2 describe-nat-gateways --region "$region" \
+        --filter "Name=vpc-id,Values=$vpc" "Name=state,Values=available,pending" \
+        --query 'length(NatGateways[])' --output text 2>/dev/null || echo "0")
+
+      total_nat_gateways=$((total_nat_gateways + nat_count))
+      total_cost_estimate=$((total_cost_estimate + nat_count * 32))
+    done
+  fi
+
+  # Get Elastic IPs
+  local total_eips
+  total_eips=$(aws ec2 describe-addresses --region "$region" \
+    --query 'length(Addresses[])' --output text 2>/dev/null || echo "0")
+
+  local unassociated_eips
+  unassociated_eips=$(aws ec2 describe-addresses --region "$region" \
+    --query 'Addresses[?AssociationId==`null`] | length(@)' --output text 2>/dev/null || echo "0")
+
+  # Store stats
+  region_stats["${region}_vpcs"]=$vpc_count
+  region_stats["${region}_instances"]=$total_instances
+  region_stats["${region}_active_clusters"]=$active_clusters
+  region_stats["${region}_leaked_vpcs"]=$leaked_vpcs
+  region_stats["${region}_nat_gateways"]=$total_nat_gateways
+  region_stats["${region}_eips"]=$total_eips
+  region_stats["${region}_unassociated_eips"]=$unassociated_eips
+  region_stats["${region}_monthly_cost"]=$total_cost_estimate
+}
+
+# Scan all regions
+for region in "${REGIONS[@]}"; do
+  get_region_inventory "$region"
+done
+
+# Output results
+echo ""
+echo "================================================================================"
+echo " INVENTORY SUMMARY"
+echo "================================================================================"
+echo ""
+
+case "$OUTPUT_FORMAT" in
+  table)
+    printf "%-15s %6s %10s %9s %10s %13s %6s %9s %12s\n" \
+      "REGION" "VPCs" "Instances" "Active" "Leaked" "NAT-GWs" "EIPs" "Unassoc" "Est.Cost/mo"
+    echo "--------------------------------------------------------------------------------"
+
+    for region in "${REGIONS[@]}"; do
+      printf "%-15s %6s %10s %9s %10s %13s %6s %9s \$%11s\n" \
+        "$region" \
+        "${region_stats[${region}_vpcs]}" \
+        "${region_stats[${region}_instances]}" \
+        "${region_stats[${region}_active_clusters]}" \
+        "${region_stats[${region}_leaked_vpcs]}" \
+        "${region_stats[${region}_nat_gateways]}" \
+        "${region_stats[${region}_eips]}" \
+        "${region_stats[${region}_unassociated_eips]}" \
+        "${region_stats[${region}_monthly_cost]}"
+    done
+    ;;
+
+  json)
+    echo "{"
+    echo "  \"account\": \"$ACCOUNT_ID\","
+    echo "  \"scan_date\": \"$(date -u +"%Y-%m-%dT%H:%M:%SZ")\","
+    echo "  \"regions\": {"
+    first=true
+    for region in "${REGIONS[@]}"; do
+      [ "$first" = false ] && echo ","
+      first=false
+      cat << EOF
+    "$region": {
+      "vpcs": ${region_stats[${region}_vpcs]},
+      "instances": ${region_stats[${region}_instances]},
+      "active_clusters": ${region_stats[${region}_active_clusters]},
+      "leaked_vpcs": ${region_stats[${region}_leaked_vpcs]},
+      "nat_gateways": ${region_stats[${region}_nat_gateways]},
+      "elastic_ips": ${region_stats[${region}_eips]},
+      "unassociated_eips": ${region_stats[${region}_unassociated_eips]},
+      "monthly_cost_estimate": ${region_stats[${region}_monthly_cost]}
+    }
+EOF
+    done
+    echo ""
+    echo "  }"
+    echo "}"
+    ;;
+
+  csv)
+    echo "Region,VPCs,Instances,Active Clusters,Leaked VPCs,NAT Gateways,Elastic IPs,Unassociated EIPs,Monthly Cost Estimate"
+    for region in "${REGIONS[@]}"; do
+      echo "${region},${region_stats[${region}_vpcs]},${region_stats[${region}_instances]},${region_stats[${region}_active_clusters]},${region_stats[${region}_leaked_vpcs]},${region_stats[${region}_nat_gateways]},${region_stats[${region}_eips]},${region_stats[${region}_unassociated_eips]},${region_stats[${region}_monthly_cost]}"
+    done
+    ;;
+esac
+
+echo ""
+echo "================================================================================"
+
+# Calculate totals
+total_vpcs=0
+total_instances=0
+total_active=0
+total_leaked=0
+total_nat_gws=0
+total_eips=0
+total_unassoc_eips=0
+total_monthly_cost=0
+
+for region in "${REGIONS[@]}"; do
+  total_vpcs=$((total_vpcs + region_stats[${region}_vpcs]))
+  total_instances=$((total_instances + region_stats[${region}_instances]))
+  total_active=$((total_active + region_stats[${region}_active_clusters]))
+  total_leaked=$((total_leaked + region_stats[${region}_leaked_vpcs]))
+  total_nat_gws=$((total_nat_gws + region_stats[${region}_nat_gateways]))
+  total_eips=$((total_eips + region_stats[${region}_eips]))
+  total_unassoc_eips=$((total_unassoc_eips + region_stats[${region}_unassociated_eips]))
+  total_monthly_cost=$((total_monthly_cost + region_stats[${region}_monthly_cost]))
+done
+
+echo ""
+log_info "TOTALS ACROSS ALL REGIONS:"
+echo "  Total VPCs:              $total_vpcs"
+echo "  Total Instances:         $total_instances"
+echo "  Active Clusters:         $total_active"
+echo "  Leaked VPCs:             $total_leaked"
+echo "  NAT Gateways:            $total_nat_gws"
+echo "  Elastic IPs:             $total_eips"
+echo "  Unassociated EIPs:       $total_unassoc_eips"
+echo "  Estimated Monthly Cost:  \$${total_monthly_cost} (NAT Gateways only)"
+echo ""
+
+# Recommendations
+if [ "$total_leaked" -gt 0 ]; then
+  log_warning "Found $total_leaked leaked VPCs!"
+  log_info "Run: ./bin/check-leaked-resources --cleanup to clean them up"
+fi
+
+if [ "$total_unassoc_eips" -gt 0 ]; then
+  log_warning "Found $total_unassoc_eips unassociated Elastic IPs"
+  log_info "Run: ./bin/check-leaked-resources --cleanup to release them"
+fi
+
+if [ "$total_nat_gws" -gt 200 ]; then
+  log_warning "High NAT Gateway count: $total_nat_gws (~\$${total_monthly_cost}/month)"
+  log_info "Consider implementing shared VPC to reduce costs"
+fi
+
+print_footer
+
+exit 0

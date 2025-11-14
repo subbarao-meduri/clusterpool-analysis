@@ -1,0 +1,337 @@
+#!/bin/bash
+#
+# cleanup-ghost-clusters - Remove ClusterDeployment records with no backing infrastructure
+#
+# This script finds and optionally deletes "ghost" ClusterDeployment objects in Kubernetes
+# that have no corresponding AWS infrastructure (no EC2 instances, no VPCs).
+#
+# Usage:
+#   cleanup-ghost-clusters [OPTIONS]
+#
+# Options:
+#   --min-age DAYS        Minimum age in days for cleanup (default: 365)
+#   --dry-run             Preview what would be deleted (default)
+#   --execute             Actually delete the ghost clusters
+#   --region REGION       AWS region to check (default: from config)
+#   --base-domain DOMAIN  Only process clusters with this base domain
+#   --help                Show this help message
+#
+
+# Source common library
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/common.sh
+source "$SCRIPT_DIR/../lib/common.sh"
+
+# Script-specific defaults
+MIN_AGE_DAYS=${MIN_AGE_DAYS:-365}
+DRY_RUN=true
+REGION=""
+FILTER_BASE_DOMAIN=""
+
+# Parse arguments
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --dry-run)
+      DRY_RUN=true
+      shift
+      ;;
+    --execute)
+      DRY_RUN=false
+      shift
+      ;;
+    --min-age)
+      MIN_AGE_DAYS="$2"
+      shift 2
+      ;;
+    --region)
+      REGION="$2"
+      shift 2
+      ;;
+    --base-domain)
+      FILTER_BASE_DOMAIN="$2"
+      shift 2
+      ;;
+    --help)
+      grep "^#" "$0" | grep -v "^#!/" | sed 's/^# //' | sed 's/^#//'
+      exit 0
+      ;;
+    *)
+      log_error "Unknown option: $1"
+      echo "Use --help for usage information"
+      exit 1
+      ;;
+  esac
+done
+
+# Initialize
+init_script
+
+# Use configured values if not overridden
+REGION="${REGION:-$AWS_PRIMARY_REGION}"
+FILTER_BASE_DOMAIN="${FILTER_BASE_DOMAIN:-$BASE_DOMAIN}"
+
+LOG_FILE=$(create_log_file "cleanup-ghost-clusters")
+exec > >(tee -a "$LOG_FILE")
+exec 2>&1
+
+print_header "GHOST CLUSTER CLEANUP - $ACCOUNT_ID"
+
+echo "Mode: $([ "$DRY_RUN" = "true" ] && echo "DRY RUN (no changes)" || echo "EXECUTE (will delete)")"
+echo "Base Domain Filter: $FILTER_BASE_DOMAIN"
+echo "Minimum Age: $MIN_AGE_DAYS days"
+echo "Region: $REGION"
+echo "Log: $LOG_FILE"
+echo ""
+
+# Function: Calculate age in days
+calculate_age() {
+  local timestamp="$1"
+  calculate_age_days "$timestamp"
+}
+
+# Function: Check for running EC2 instances
+check_instances() {
+  local cluster_name="$1"
+  local count
+
+  count=$(aws ec2 describe-instances --region "$REGION" \
+    --filters "Name=tag:Name,Values=${cluster_name}*" \
+              "Name=instance-state-name,Values=running,stopped,pending" \
+    --query 'length(Reservations[].Instances[])' \
+    --output text 2>/dev/null || echo "0")
+
+  echo "${count:-0}"
+}
+
+# Function: Check for VPCs
+check_vpcs() {
+  local infra_id="$1"
+
+  if [ -z "$infra_id" ] || [ "$infra_id" = "N/A" ]; then
+    echo ""
+    return
+  fi
+
+  local vpcs
+  vpcs=$(aws ec2 describe-vpcs --region "$REGION" \
+    --filters "Name=tag:kubernetes.io/cluster/${infra_id},Values=owned" \
+    --query 'Vpcs[].VpcId' \
+    --output text 2>/dev/null || echo "")
+
+  echo "$vpcs"
+}
+
+# Function: Check for NAT Gateways
+check_nat_gateways() {
+  local vpc_id="$1"
+
+  if [ -z "$vpc_id" ]; then
+    echo "0"
+    return
+  fi
+
+  local count
+  count=$(aws ec2 describe-nat-gateways --region "$REGION" \
+    --filter "Name=vpc-id,Values=$vpc_id" "Name=state,Values=available,pending" \
+    --query 'length(NatGateways[])' \
+    --output text 2>/dev/null || echo "0")
+
+  echo "${count:-0}"
+}
+
+# Function: Delete cluster deployment
+delete_cluster_deployment() {
+  local cluster_name="$1"
+  local namespace="$2"
+
+  if [ "$DRY_RUN" = "true" ]; then
+    log_warning "  [DRY RUN] Would remove finalizers and delete ClusterDeployment"
+    log_warning "  [DRY RUN] Would delete namespace: $namespace"
+    return 0
+  fi
+
+  log_info "  Removing finalizers..."
+  if ! kubectl --kubeconfig="$KUBECONFIG" patch clusterdeployment.hive "$cluster_name" -n "$namespace" \
+    --type json -p='[{"op": "remove", "path": "/metadata/finalizers"}]' 2>/dev/null; then
+    log_error "  Failed to remove finalizers"
+    return 1
+  fi
+
+  log_info "  Deleting ClusterDeployment..."
+  if ! kubectl --kubeconfig="$KUBECONFIG" delete clusterdeployment.hive "$cluster_name" -n "$namespace" --wait=false 2>/dev/null; then
+    log_error "  Failed to delete ClusterDeployment"
+    return 1
+  fi
+
+  log_info "  Deleting namespace..."
+  if ! kubectl --kubeconfig="$KUBECONFIG" delete namespace "$namespace" --wait=false 2>/dev/null; then
+    log_warning "  Failed to delete namespace (may not exist)"
+  fi
+
+  log_success "  Successfully deleted"
+  return 0
+}
+
+# Main processing
+log_info "Fetching ClusterDeployments for $ACCOUNT_ID account..."
+
+# Get cluster deployments - try all namespaces first, fall back to namespace list
+clusters_json=$(kubectl --kubeconfig="$KUBECONFIG" get clusterdeployment.hive -A -o json 2>/dev/null)
+
+if [ -z "$clusters_json" ] || [ "$(echo "$clusters_json" | jq -r '.items | length')" = "0" ]; then
+  log_warning "Cannot list cluster deployments across all namespaces (may lack permissions)"
+  log_info "Attempting to list namespaces and query individually..."
+
+  # Get list of namespaces we can access
+  namespaces=$(kubectl --kubeconfig="$KUBECONFIG" get namespaces -o json 2>/dev/null | \
+    jq -r '.items[].metadata.name' 2>/dev/null || echo "")
+
+  if [ -z "$namespaces" ]; then
+    log_error "Cannot list namespaces. You may need to:"
+    log_error "  1. Request permissions to list cluster deployments across namespaces, OR"
+    log_error "  2. Export AWS credentials directly: export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=..."
+    log_error "  3. This tool requires access to view cluster deployments to verify they don't have AWS resources"
+    exit 1
+  fi
+
+  # Query each namespace for cluster deployments
+  log_info "Scanning $(echo "$namespaces" | wc -l | tr -d ' ') namespaces..."
+  clusters_json='{"items":[]}'
+
+  for ns in $namespaces; do
+    ns_clusters=$(kubectl --kubeconfig="$KUBECONFIG" get clusterdeployment.hive -n "$ns" -o json 2>/dev/null || echo '{"items":[]}')
+    clusters_json=$(echo "$clusters_json $ns_clusters" | jq -s '{"items": (.[0].items + .[1].items)}')
+  done
+fi
+
+total_clusters=$(echo "$clusters_json" | jq -r '.items | length')
+account_clusters=$(echo "$clusters_json" | jq -r --arg domain "$FILTER_BASE_DOMAIN" \
+  '[.items[] | select(.spec.baseDomain == $domain)] | length')
+
+log_success "Found $total_clusters total clusters"
+log_success "Found $account_clusters clusters for base domain: $FILTER_BASE_DOMAIN"
+echo ""
+
+# Counters
+processed=0
+deleted=0
+skipped=0
+
+echo "================================================================================"
+echo " PROCESSING CLUSTERS (age >= $MIN_AGE_DAYS days)"
+echo "================================================================================"
+echo ""
+
+while IFS=$'\t' read -r name namespace created region installed infra_id base_domain claim_name; do
+  processed=$((processed + 1))
+
+  # Calculate age
+  age_days=$(calculate_age "$created")
+
+  # Skip if not old enough
+  if [ "$age_days" -lt "$MIN_AGE_DAYS" ]; then
+    continue
+  fi
+
+  echo "--------------------------------------------------------------------------------"
+  log_info "Cluster: $name"
+  echo "  Namespace:   $namespace"
+  echo "  Created:     $created"
+  echo "  Age:         $age_days days"
+  echo "  Region:      ${region:-unknown}"
+  echo "  Installed:   ${installed:-unknown}"
+  echo "  Infra ID:    ${infra_id:-N/A}"
+  echo "  Base Domain: ${base_domain:-N/A}"
+  echo "  Claim Name:  ${claim_name:-N/A}"
+  echo ""
+
+  # Check for running instances
+  log_info "  Checking for EC2 instances..."
+  instance_count=$(check_instances "$name")
+
+  if [ "$instance_count" -gt 0 ]; then
+    log_error "  SKIPPING: Found $instance_count running instance(s) - cluster is ACTIVE"
+    echo ""
+    ((skipped++))
+    continue
+  fi
+  log_success "  No running instances"
+
+  # Check for VPCs
+  log_info "  Checking for VPCs..."
+  vpc_ids=$(check_vpcs "$infra_id")
+
+  if [ -n "$vpc_ids" ]; then
+    log_warning "  Found VPC(s): $vpc_ids"
+
+    # Check for NAT Gateways
+    for vpc in $vpc_ids; do
+      nat_count=$(check_nat_gateways "$vpc")
+      if [ "$nat_count" -gt 0 ]; then
+        log_error "  SKIPPING: Found $nat_count NAT Gateway(s) - AWS resources still exist"
+        log_error "  Please run AWS cleanup first with: check-leaked-resources --cleanup"
+        echo ""
+        ((skipped++))
+        continue 2
+      fi
+    done
+
+    log_warning "  VPC exists but no NAT Gateways - may need manual VPC cleanup"
+  else
+    log_success "  No VPCs found"
+  fi
+
+  # Cluster is safe to delete
+  echo ""
+  log_success "  Cluster is a GHOST (no instances, no active resources)"
+  log_success "  Safe to delete"
+  echo ""
+
+  # Delete the cluster
+  if delete_cluster_deployment "$name" "$namespace"; then
+    ((deleted++))
+  else
+    log_error "  Deletion failed"
+    ((skipped++))
+  fi
+
+  echo ""
+
+done < <(echo "$clusters_json" | jq -r --arg min_age "$MIN_AGE_DAYS" --arg domain "$FILTER_BASE_DOMAIN" '
+  .items[] |
+  select(
+    (.spec.baseDomain == $domain) and
+    ((.metadata.creationTimestamp | fromdateiso8601) < (now - ($min_age | tonumber * 86400)))
+  ) |
+  [
+    .metadata.name,
+    .metadata.namespace,
+    .metadata.creationTimestamp,
+    (.spec.platform.aws.region // "unknown"),
+    (.spec.installed // false | tostring),
+    (.spec.clusterMetadata.infraID // "N/A"),
+    (.spec.baseDomain // "N/A"),
+    (.spec.clusterPoolRef.claimName // "N/A")
+  ] | @tsv
+')
+
+# Summary
+echo "================================================================================"
+echo " CLEANUP SUMMARY"
+echo "================================================================================"
+echo "Total clusters processed:    $processed"
+echo "Ghost clusters deleted:      $deleted"
+echo "Clusters skipped (active):   $skipped"
+echo ""
+echo "Mode: $([ "$DRY_RUN" = "true" ] && echo "DRY RUN (no changes made)" || echo "EXECUTED (changes applied)")"
+echo "================================================================================"
+
+if [ "$DRY_RUN" = "true" ]; then
+  echo ""
+  log_warning "This was a DRY RUN. To actually delete clusters, run with --execute"
+  echo ""
+fi
+
+print_footer
+
+exit 0

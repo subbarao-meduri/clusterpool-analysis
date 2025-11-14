@@ -1,0 +1,238 @@
+#!/bin/bash
+#
+# check-leaked-resources - Detect leaked AWS resources from failed cluster deprovisions
+#
+# This script scans AWS for orphaned resources that were left behind when cluster
+# deprovision operations failed. It can detect and optionally clean up:
+#   - Elastic IPs (unassociated)
+#   - NAT Gateways (without active instances)
+#   - VPCs (with kubernetes cluster tags but no instances)
+#   - Internet Gateways
+#   - Subnets
+#   - Security Groups
+#   - EBS Volumes
+#
+# Usage:
+#   check-leaked-resources [OPTIONS]
+#
+# Options:
+#   --region REGION       AWS region to scan (default: from config)
+#   --all-regions         Scan all configured regions
+#   --dry-run             Only detect, don't clean up (default)
+#   --cleanup             Actually delete leaked resources
+#   --min-age DAYS        Only report resources older than N days (default: 1)
+#   --help                Show this help message
+#
+
+# Source common library
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/common.sh
+source "$SCRIPT_DIR/../lib/common.sh"
+
+# Script-specific defaults
+DRY_RUN=true
+MIN_AGE_DAYS=1
+REGIONS=()
+SCAN_ALL_REGIONS=false
+
+# Parse arguments
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --region)
+      REGIONS+=("$2")
+      shift 2
+      ;;
+    --all-regions)
+      SCAN_ALL_REGIONS=true
+      shift
+      ;;
+    --dry-run)
+      DRY_RUN=true
+      shift
+      ;;
+    --cleanup)
+      DRY_RUN=false
+      shift
+      ;;
+    --min-age)
+      MIN_AGE_DAYS="$2"
+      shift 2
+      ;;
+    --help)
+      grep "^#" "$0" | grep -v "^#!/" | sed 's/^# //' | sed 's/^#//'
+      exit 0
+      ;;
+    *)
+      log_error "Unknown option: $1"
+      echo "Use --help for usage information"
+      exit 1
+      ;;
+  esac
+done
+
+# Initialize
+init_script
+
+# Determine regions to scan
+if [ "$SCAN_ALL_REGIONS" = "true" ]; then
+  IFS=',' read -ra REGIONS <<< "${AWS_REGIONS:-us-east-1,us-east-2}"
+elif [ ${#REGIONS[@]} -eq 0 ]; then
+  REGIONS=("$AWS_PRIMARY_REGION")
+fi
+
+LOG_FILE=$(create_log_file "check-leaked-resources")
+exec > >(tee -a "$LOG_FILE")
+exec 2>&1
+
+print_header "LEAKED AWS RESOURCES SCANNER"
+
+echo "Mode: $([ "$DRY_RUN" = "true" ] && echo "DRY RUN (detection only)" || echo "CLEANUP (will delete resources)")"
+echo "Regions: ${REGIONS[*]}"
+echo "Min Age: $MIN_AGE_DAYS days"
+echo "Log: $LOG_FILE"
+echo ""
+
+# Counters
+total_leaked_vpcs=0
+total_leaked_eips=0
+total_leaked_nat_gws=0
+total_cost_estimate=0
+
+# Function: Check for orphaned VPCs
+check_orphaned_vpcs() {
+  local region="$1"
+  log_info "Checking for orphaned VPCs in $region..."
+
+  # Get all VPCs with kubernetes.io/cluster tags
+  local vpcs
+  vpcs=$(aws ec2 describe-vpcs --region "$region" \
+    --filters "Name=tag-key,Values=kubernetes.io/cluster/*" \
+    --query 'Vpcs[].VpcId' --output text 2>/dev/null || echo "")
+
+  if [ -z "$vpcs" ]; then
+    log_info "No Kubernetes VPCs found in $region"
+    return
+  fi
+
+  for vpc in $vpcs; do
+    # Check if VPC has running instances
+    local instance_count
+    instance_count=$(aws ec2 describe-instances --region "$region" \
+      --filters "Name=vpc-id,Values=$vpc" "Name=instance-state-name,Values=running,stopped,pending" \
+      --query 'length(Reservations[].Instances[])' --output text 2>/dev/null || echo "0")
+
+    if [ "$instance_count" = "0" ]; then
+      # Get VPC tags to find cluster name
+      local cluster_tag
+      cluster_tag=$(aws ec2 describe-vpcs --region "$region" --vpc-ids "$vpc" \
+        --query 'Vpcs[0].Tags[?starts_with(Key, `kubernetes.io/cluster/`)].Key' \
+        --output text 2>/dev/null | sed 's|kubernetes.io/cluster/||')
+
+      # Check if cluster exists in Hive (search in accessible namespaces)
+      local hive_check
+      # Try to find cluster deployment with this name in any accessible namespace
+      hive_check=$(kubectl --kubeconfig="$KUBECONFIG" get clusterdeployment.hive -A \
+        --field-selector metadata.name="$cluster_tag" 2>/dev/null | grep -c "$cluster_tag" || echo "0")
+
+      # If we can't query all namespaces, cluster is probably not in Hive (orphaned)
+      if [ $? -ne 0 ]; then
+        log_debug "Cannot query all namespaces, assuming cluster is orphaned"
+        hive_check="0"
+      fi
+
+      if [ "$hive_check" = "0" ]; then
+        log_warning "Found orphaned VPC: $vpc (cluster: $cluster_tag, no instances)"
+        ((total_leaked_vpcs++))
+
+        # Check for NAT Gateways
+        local nat_count
+        nat_count=$(aws ec2 describe-nat-gateways --region "$region" \
+          --filter "Name=vpc-id,Values=$vpc" "Name=state,Values=available,pending" \
+          --query 'length(NatGateways[])' --output text 2>/dev/null || echo "0")
+
+        if [ "$nat_count" -gt 0 ]; then
+          log_warning "  NAT Gateways: $nat_count (~\$$(echo "$nat_count * 32.40" | bc)/month)"
+          ((total_leaked_nat_gws += nat_count))
+          ((total_cost_estimate += nat_count * 32))
+        fi
+
+        if [ "$DRY_RUN" = "false" ]; then
+          log_info "  Cleaning up VPC $vpc..."
+          # Use hiveutil for safe cleanup
+          if [ -x "$HIVEUTIL_PATH" ] && [ -n "$cluster_tag" ]; then
+            "$HIVEUTIL_PATH" --region="$region" aws-tag-deprovision \
+              "kubernetes.io/cluster/${cluster_tag}=owned" 2>&1 | sed 's/^/    /'
+          else
+            log_warning "  Skipping cleanup: hiveutil not found or cluster tag missing"
+          fi
+        fi
+      fi
+    fi
+  done
+}
+
+# Function: Check for unassociated Elastic IPs
+check_unassociated_eips() {
+  local region="$1"
+  log_info "Checking for unassociated Elastic IPs in $region..."
+
+  local eips
+  eips=$(aws ec2 describe-addresses --region "$region" \
+    --query 'Addresses[?AssociationId==`null`].[PublicIp,AllocationId]' \
+    --output text 2>/dev/null || echo "")
+
+  if [ -z "$eips" ]; then
+    log_info "No unassociated EIPs found in $region"
+    return
+  fi
+
+  while read -r public_ip allocation_id; do
+    [ -z "$public_ip" ] && continue
+
+    log_warning "Found unassociated EIP: $public_ip ($allocation_id) (~\$3.60/month)"
+    ((total_leaked_eips++))
+    ((total_cost_estimate += 3))
+
+    if [ "$DRY_RUN" = "false" ]; then
+      if confirm_action "Release EIP $public_ip?"; then
+        aws ec2 release-address --region "$region" --allocation-id "$allocation_id" 2>&1 | sed 's/^/  /'
+        log_success "Released EIP $public_ip"
+      fi
+    fi
+  done <<< "$eips"
+}
+
+# Main scan loop
+for region in "${REGIONS[@]}"; do
+  echo "================================================================================"
+  log_info "Scanning region: $region"
+  echo "================================================================================"
+  echo ""
+
+  check_orphaned_vpcs "$region"
+  check_unassociated_eips "$region"
+
+  echo ""
+done
+
+# Summary
+echo "================================================================================"
+echo " SCAN SUMMARY"
+echo "================================================================================"
+echo "Regions scanned: ${#REGIONS[@]}"
+echo "Orphaned VPCs: $total_leaked_vpcs"
+echo "Orphaned NAT Gateways: $total_leaked_nat_gws"
+echo "Unassociated EIPs: $total_leaked_eips"
+echo "Estimated monthly cost: \$${total_cost_estimate}"
+echo ""
+echo "Mode: $([ "$DRY_RUN" = "true" ] && echo "DRY RUN (no changes made)" || echo "CLEANUP EXECUTED")"
+echo "================================================================================"
+
+if [ "$DRY_RUN" = "true" ]; then
+  echo ""
+  log_info "This was a dry run. To perform cleanup, run with --cleanup"
+fi
+
+print_footer
+
+exit 0

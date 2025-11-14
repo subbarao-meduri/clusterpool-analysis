@@ -1,0 +1,29 @@
+apiVersion: hive.openshift.io/v1
+kind: ClusterPool
+metadata:
+  name: sno-4xlarge-420-test-byo-vpc
+  namespace: your-namespace
+  labels:
+    byo-vpc: "true"
+    vpc-az: "us-east-1a"
+    cloud: AWS
+    region: us-east-1
+    vendor: OpenShift
+    architecture: arm64
+    cluster.open-cluster-management.io/clusterset: your-clusterset
+spec:
+  baseDomain: your-account.example.com
+  imageSetRef:
+    name: img4.20.2-multi-appsub
+  installConfigSecretTemplateRef:
+    name: install-config-sno-test-byo-vpc
+  platform:
+    aws:
+      credentialsSecretRef:
+        name: your-namespace-aws-creds
+      region: us-east-1
+  pullSecretRef:
+    name: your-namespace-ocp-pull-secret
+  size: 1
+  runningCount: 1
+  skipMachinePools: true

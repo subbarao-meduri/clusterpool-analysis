@@ -1,0 +1,3 @@
+VPC_ID=vpc-xxxxxxxxxxxx
+PUBLIC_SUBNET=subnet-xxxxxxxxxxxx
+PRIVATE_SUBNET=subnet-xxxxxxxxxxxx

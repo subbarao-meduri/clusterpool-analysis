@@ -1,0 +1,40 @@
+# ═══════════════════════════════════════════════════════════════════════
+# Example Terraform Variables for SNO Single-AZ VPC
+# ═══════════════════════════════════════════════════════════════════════
+# Copy this file to terraform.tfvars and customize for your environment
+# ═══════════════════════════════════════════════════════════════════════
+
+# AWS Region
+aws_region = "us-east-1"
+
+# Single Availability Zone for SNO clusters
+# Choose one AZ in your region
+availability_zone = "us-east-1a"
+
+# VPC Name Prefix
+vpc_name = "sno-shared-vpc-us-east-1a"
+
+# VPC CIDR Block
+# This should be large enough to accommodate multiple SNO clusters
+# Each cluster will create additional resources within this VPC
+vpc_cidr = "10.0.0.0/16"
+
+# Public Subnet CIDR
+# Used for NAT Gateway and Internet Gateway
+public_subnet_cidr = "10.0.0.0/24"
+
+# Private Subnet CIDR
+# SNO cluster nodes will be placed here
+# /22 = 1024 IPs = ~50 SNO clusters (20 IPs per cluster)
+# Note: For /22, third octet must be divisible by 4 (0, 4, 8, 12, ...)
+private_subnet_cidr = "10.0.4.0/22"
+
+# Additional Tags
+tags = {
+  ManagedBy   = "Terraform"
+  Purpose     = "SNO-Clusters"
+  Environment = "dev07"
+  Team        = "ACM-Observability"
+  CostCenter  = "Engineering"
+}
+

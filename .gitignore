@@ -1,0 +1,80 @@
+# Environment and configuration
+config.env
+*.env
+!*.env.example
+
+# AWS credentials
+*.pem
+*.key
+aws-credentials.json
+
+# Logs
+*.log
+logs/
+/tmp/
+
+# Terraform
+**/.terraform/
+**/.terraform.lock.hcl
+*.tfstate
+*.tfstate.backup*
+terraform.tfvars
+!terraform.tfvars.example
+terraform_output
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Linux
+*~
+.directory
+
+# Editor files
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+*.iml
+
+# Backup files
+*.bak
+*.backup
+*.old
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+
+# Python (if any helper scripts)
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+venv/
+ENV/
+
+# Node (if any)
+node_modules/
+npm-debug.log*
+
+# Output and generated files
+output/
+reports/*.html
+reports/*.pdf
+
+# Archives
+*.tar
+*.tar.gz
+*.zip
+
+# Sensitive or large data files
+*.csv
+*.xlsx
+dump/
+
+claude.md
+.claude/

@@ -1,0 +1,44 @@
+apiVersion: v1
+metadata:
+  name: install-config-sno-test-byo-vpc
+baseDomain: your-account.example.com
+controlPlane:
+  hyperthreading: Enabled
+  name: master
+  replicas: 1
+  architecture: arm64
+  platform:
+    aws:
+      zones:
+        - us-east-1a
+      rootVolume:
+        size: 100
+        type: gp3
+      type: m7g.4xlarge
+compute:
+- hyperthreading: Enabled
+  name: worker
+  replicas: 0
+  architecture: arm64
+  platform:
+    aws:
+      type: m7g.large
+      rootVolume:
+        size: 40
+        type: gp3
+networking:
+  networkType: OVNKubernetes
+  clusterNetwork:
+  - cidr: 10.128.0.0/14
+    hostPrefix: 23
+  machineNetwork:
+  - cidr: 10.0.0.0/16
+  serviceNetwork:
+  - 172.30.0.0/16
+platform:
+  aws:
+    region: us-east-1
+    subnets:
+      - subnet-xxxxxxxxxxxx  # Public subnet from terraform output
+      - subnet-xxxxxxxxxxxx  # Private subnet from terraform output
+pullSecret: ""
