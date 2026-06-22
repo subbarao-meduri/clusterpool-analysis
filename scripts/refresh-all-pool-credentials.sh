@@ -6,7 +6,19 @@
 set -e -o pipefail
 
 NAMESPACE="acm-observability-usa"
-POOLS=("ocp-419" "sno-419" "sno-420" "sno-4xlarge-418" "sno-4xlarge-419" "sno-4xlarge-420")
+
+# Dynamically discover all cluster pools in the namespace instead of hardcoding
+echo "Discovering cluster pools in namespace: $NAMESPACE"
+POOLS=()
+while IFS= read -r pool; do
+    [ -n "$pool" ] && POOLS+=("$pool")
+done < <(kubectl get clusterpool -n "$NAMESPACE" --no-headers -o custom-columns=NAME:.metadata.name 2>/dev/null)
+
+if [ ${#POOLS[@]} -eq 0 ]; then
+    echo "ERROR: No cluster pools found in namespace $NAMESPACE"
+    echo "  Check KUBECONFIG and namespace access."
+    exit 1
+fi
 
 echo "======================================================"
 echo "🔐 Refreshing Credentials for All ClusterPools"
